@@ -1,0 +1,36 @@
+#!/bin/bash
+#SBATCH --job-name=test_gusto_dry_baro
+#SBATCH --output=test_gusto_dry_baro.out
+#SBATCH --time=12:00:00
+#SBATCH --nodes=4
+#SBATCH --ntasks-per-node=72
+#SBATCH --mem=225G
+#SBATCH --distribution=block:block
+#SBATCH --exclusive
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+
+start_core=0
+stride=2
+ntasks=${SLURM_NTASKS_PER_NODE}
+cpu_map=$(python3 -c "print(','.join(str(${start_core} + i * ${stride}) for i in range(${ntasks})))")
+
+echo "$cpu_map"
+echo "Allocated CPUs: $(taskset -cp $$)"
+echo "SLURM allocated memory: $SLURM_MEM_PER_NODE MB"
+
+
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+export CASE_STUDY_DIR=/home/u35z/alexbrown.u35z/dc_isambard/ridc
+
+source $GUSTO_ENV/bin/activate
+
+
+#srun  --hint=nomultithread --cpu_bind=map_cpu:${cpu_map} /projects/u35z/xthi/src/xthi_mpi
+
+srun --hint=nomultithread --cpu_bind=map_cpu:${cpu_map} python3 ${CASE_STUDY_DIR}/compressible_euler/dry_baroclinic_sphere.py --ncell_per_edge 16 --tmax 1036800 --dt 900 --dumpfreq 96
+

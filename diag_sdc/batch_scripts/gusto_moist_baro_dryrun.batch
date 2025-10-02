@@ -1,0 +1,24 @@
+#!/bin/bash
+#SBATCH --job-name=test_gusto_moist_baro
+#SBATCH --output=test_gusto_moist_baro.out
+#SBATCH --time=03:00:00
+#SBATCH --nodes=4
+#SBATCH --ntasks-per-node=1
+#SBATCH --mem=225G
+#SBATCH --distribution=block:block
+#SBATCH --exclusive
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+export CASE_STUDY_DIR=/home/u35z/alexbrown.u35z/dc_isambard/diag_sdc
+
+source $GUSTO_ENV/bin/activate
+
+
+srun --hint=nomultithread python3 ${CASE_STUDY_DIR}/compressible_euler/moist_baroclinic_channel.py --dt 1 --tmax 10 --nx 40
+

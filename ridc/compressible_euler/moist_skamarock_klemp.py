@@ -1,0 +1,326 @@
+"""
+A moist version of the non-hydrostatic vertical slice gravity wave test case of
+Skamarock and Klemp, as described in Bendall et al, 2020:
+``A compatible finite‐element discretisation for the moist compressible Euler
+equations'', QJRMS.
+
+The gravity wave propagates through a saturated and cloudy atmosphere, so that
+evaporation and condensation impact the development of the wave.
+"""
+from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
+
+from petsc4py import PETSc
+PETSc.Sys.popErrorHandler()
+from firedrake import (
+    as_vector, SpatialCoordinate, PeriodicIntervalMesh, ExtrudedMesh, exp, sin,
+    Function, pi, errornorm, TestFunction, dx, BrokenElement, FunctionSpace,
+    NonlinearVariationalProblem, NonlinearVariationalSolver, Ensemble, COMM_WORLD
+)
+from gusto import (
+    Domain, IO, OutputParameters, SemiImplicitQuasiNewton, SSPRK3, DGUpwind,
+    Perturbation, thermodynamics, CompressibleParameters,
+    CompressibleEulerEquations, RungeKuttaFormulation, CompressibleSolver,
+    WaterVapour, CloudWater, Theta_e, Recoverer, saturated_hydrostatic_balance,
+    EmbeddedDGOptions, ForwardEuler, SaturationAdjustment, SubcyclingOptions, SUPGOptions,
+    Parallel_RIDC, time_derivative, transport, horizontal_transport, vertical_transport,
+    implicit, explicit, split_continuity_form, split_hv_advective_form, SplitDGUpwind, Timestepper,
+    IMEX_Euler, source_label, SplitPhysicsTimestepper
+)
+
+moist_skamarock_klemp_defaults = {
+    'ncolumns': 150,
+    'nlayers': 10,
+    'dt': 60.0,
+    'tmax': 3600.,
+    'dumpfreq': 25,
+    'dirname': 'moist_skamarock_klemp'
+}
+
+
+def moist_skamarock_klemp(
+        ncolumns=moist_skamarock_klemp_defaults['ncolumns'],
+        nlayers=moist_skamarock_klemp_defaults['nlayers'],
+        dt=moist_skamarock_klemp_defaults['dt'],
+        tmax=moist_skamarock_klemp_defaults['tmax'],
+        dumpfreq=moist_skamarock_klemp_defaults['dumpfreq'],
+        dirname=moist_skamarock_klemp_defaults['dirname']
+):
+
+    # ------------------------------------------------------------------------ #
+    # Test case parameters
+    # ------------------------------------------------------------------------ #
+
+    domain_width = 3.0e5      # Width of domain (m)
+    domain_height = 1.0e4     # Height of domain (m)
+    Tsurf = 300.              # Temperature at surface (K)
+    wind_initial = 20.        # Initial wind in x direction (m/s)
+    pert_width = 5.0e3        # Width parameter of perturbation (m)
+    deltaTheta = 1.0e-2       # Magnitude of theta perturbation (K)
+    N = 0.01                  # Brunt-Vaisala frequency (1/s)
+    total_water = 0.02        # total moisture mixing ratio, in kg/kg
+
+    # ------------------------------------------------------------------------ #
+    # Our settings for this set up
+    # ------------------------------------------------------------------------ #
+
+    element_order = 1
+    alpha = 0.5
+    u_eqn_type = 'vector_advection_form'
+
+    # ------------------------------------------------------------------------ #
+    # Set up model objects
+    # ------------------------------------------------------------------------ #
+
+    # Domain
+    k = 3
+    M = 6
+    J = int(tmax/dt)
+    my_ensemble = Ensemble(COMM_WORLD, COMM_WORLD.size//(k+1))
+    base_mesh = PeriodicIntervalMesh(ncolumns, domain_width, comm=my_ensemble.comm)
+    mesh = ExtrudedMesh(base_mesh, nlayers, layer_height=domain_height/nlayers)
+    domain = Domain(mesh, dt, "CG", element_order)
+
+    # Equation
+    parameters = CompressibleParameters(mesh)
+    tracers = [WaterVapour(), CloudWater()]
+    eqns = CompressibleEulerEquations(
+        domain, parameters, active_tracers=tracers,
+        u_transport_option=u_eqn_type
+    )
+     # Transport schemes
+    eqns = split_continuity_form(eqns)
+    eqns = split_hv_advective_form(eqns, "rho")
+    eqns = split_hv_advective_form(eqns, "theta")
+    opts =SUPGOptions(suboptions={"theta": [transport],
+                            "water_vapour":[transport],
+                            "cloud_water": [transport]})
+
+
+    # I/O
+    rank_dirname = dirname+"comm"+str(my_ensemble.ensemble_comm.rank)
+    output = OutputParameters(
+        dirname=rank_dirname, dumpfreq=dumpfreq, dump_vtus=False, dump_nc=True
+    )
+
+    diagnostic_fields = [Theta_e(eqns), Perturbation('Theta_e')]
+    io = IO(domain, output, diagnostic_fields=diagnostic_fields)
+
+
+    transport_methods = [
+        DGUpwind(eqns, "u"), SplitDGUpwind(eqns, "rho"), SplitDGUpwind(eqns, "theta", ibp=SUPGOptions.ibp),
+        DGUpwind(eqns, "water_vapour", ibp=SUPGOptions.ibp), DGUpwind(eqns, "cloud_water", ibp=SUPGOptions.ibp)
+    ]
+
+    nl_solver_parameters = {
+    "snes_converged_reason": None,
+    "snes_lag_preconditioner_persists":None,
+    "snes_lag_preconditioner":-2,
+    "snes_lag_jacobian": -2,
+    "snes_lag_jacobian_persists": None,
+    "snes_ksp_ew": None,
+    "snes_ksp_ew_version": 2,
+    "snes_ksp_ew_rtol0": 1e-2,
+    "snes_ksp_ew_threshold": 5e-5,
+    "mat_type": "matfree",
+    "pmat_type":"aij",
+    "ksp_type": "gmres",
+    "ksp_gmres_restart": 100,
+    "ksp_converged_reason": None,
+    "ksp_atol": 1e-6,
+    "ksp_rtol": 1e-6,
+    "snes_atol": 1e-5,
+    "snes_rtol": 1e-5,
+    "ksp_max_it": 400,
+    "pc_type": "python",
+    "pc_python_type": "firedrake.AssembledPC","assembled": {
+        "pc_type": "python",
+        "pc_python_type": "firedrake.ASMStarPC",
+        "pc_star": {
+            "construct_dim": 0,
+            "sub_sub": {
+                "pc_type": "ilu",
+                "pc_factor_levels": 1,
+                "pc_factor_mat_ordering_type": "rcm",
+                "pc_factor_reuse_ordering": None,
+                "pc_factor_reuse_fill": None,
+                "pc_factor_fill": 1.0
+            }
+        },
+    },}
+
+    linear_solver_parameters = {'snes_type': 'ksponly',
+                                'ksp_rtol': 1e-5,
+                                'ksp_rtol': 1e-7,
+                                'ksp_type': 'cg',
+                                'pc_type': 'bjacobi',
+                                'sub_pc_type': 'ilu'}
+    physics_schemes = [(SaturationAdjustment(eqns), ForwardEuler(domain))]
+
+    eqns.label_terms(lambda t: not any(t.has_label(time_derivative, source_label, transport)), implicit)
+    eqns.label_terms(lambda t: t.has_label(transport) and t.has_label(horizontal_transport), explicit)
+    eqns.label_terms(lambda t: t.has_label(transport) and t.has_label(vertical_transport), implicit)
+    eqns.label_terms(lambda t: t.has_label(transport) and not any(t.has_label(horizontal_transport, vertical_transport)), explicit)
+    base_scheme = IMEX_Euler(domain, options = opts, nonlinear_solver_parameters=nl_solver_parameters, linear_solver_parameters=linear_solver_parameters)
+    scheme = Parallel_RIDC(base_scheme, domain, M, k, J, output_freq=dumpfreq, options=opts, flush_freq=5, nonlinear_solver_parameters=nl_solver_parameters,
+                           linear_solver_parameters=linear_solver_parameters, communicator=my_ensemble)
+    # Time stepper
+    stepper = SplitPhysicsTimestepper(eqns, scheme, io, transport_methods, physics_schemes=physics_schemes)
+
+    # ------------------------------------------------------------------------ #
+    # Initial conditions
+    # ------------------------------------------------------------------------ #
+
+    u0 = stepper.fields("u")
+    rho0 = stepper.fields("rho")
+    theta0 = stepper.fields("theta")
+    water_v0 = stepper.fields("water_vapour")
+    water_c0 = stepper.fields("cloud_water")
+
+    # spaces
+    Vt = domain.spaces("theta")
+    Vr = domain.spaces("DG")
+
+    # Thermodynamic constants required for setting initial conditions
+    # and reference profiles
+    g = parameters.g
+
+    x, z = SpatialCoordinate(mesh)
+    quadrature_degree = (4, 4)
+    dxp = dx(degree=(quadrature_degree))
+
+    # N^2 = (g/theta)dtheta/dz => dtheta/dz = theta N^2g => theta=theta_0exp(N^2gz)
+    theta_e = Function(Vt).interpolate(Tsurf*exp(N**2*z/g))
+    water_t = Function(Vt).assign(total_water)
+    u0.project(as_vector([wind_initial, 0.0]))
+
+    # Calculate hydrostatic fields
+    saturated_hydrostatic_balance(eqns, stepper.fields, theta_e, water_t)
+
+    # Add perturbation to theta_e ----------------------------------------------
+    # Need to store background state for theta_e
+    theta_e_b = stepper.fields("Theta_e_bar", space=Vt)
+    theta_e_b.assign(theta_e)
+    theta_e_pert = (
+        deltaTheta * sin(pi*z/domain_height)
+        / (1 + (x - domain_width/2)**2 / pert_width**2)
+    )
+    theta_e.interpolate(theta_e + theta_e_pert)
+
+    # Find perturbed rho, water_v and theta_vd ---------------------------------
+    # expressions for finding theta0 and water_v0 from theta_e and water_t
+    rho_averaged = Function(Vt)
+    rho_recoverer = Recoverer(rho0, rho_averaged)
+
+    # make expressions to evaluate residual
+    exner_expr = thermodynamics.exner_pressure(eqns.parameters, rho_averaged, theta0)
+    p_expr = thermodynamics.p(eqns.parameters, exner_expr)
+    T_expr = thermodynamics.T(eqns.parameters, theta0, exner_expr, water_v0)
+    theta_e_expr = thermodynamics.theta_e(eqns.parameters, T_expr, p_expr, water_v0, water_t)
+    msat_expr = thermodynamics.r_sat(eqns.parameters, T_expr, p_expr)
+
+    # Create temporary functions for iterating towards correct initial conditions
+    water_v_h = Function(Vt)
+    theta_h = Function(Vt)
+    theta_e_test = Function(Vt)
+    rho_h = Function(Vr)
+    zeta = TestFunction(Vr)
+
+    # Set existing ref variables (which define the pressure which is unchanged)
+    rho_b = Function(Vr).assign(rho0)
+    theta_b = Function(Vt).assign(theta0)
+
+    rho_form = zeta * rho_h * theta0 * dxp - zeta * rho_b * theta_b * dxp
+    rho_prob = NonlinearVariationalProblem(rho_form, rho_h)
+    rho_solver = NonlinearVariationalSolver(rho_prob)
+
+    max_outer_solve_count = 40
+    max_theta_solve_count = 15
+    max_inner_solve_count = 5
+    delta = 0.8
+
+    # We have to simultaneously solve for the initial rho, theta_vd and water_v
+    # This is done by nested fixed point iterations
+    for _ in range(max_outer_solve_count):
+
+        rho_solver.solve()
+        rho0.assign(rho0 * (1 - delta) + delta * rho_h)
+        rho_recoverer.project()
+
+        theta_e_test.interpolate(theta_e_expr)
+        if errornorm(theta_e_test, theta_e) < 1e-6:
+            break
+
+        for _ in range(max_theta_solve_count):
+            theta_h.interpolate(theta_e / theta_e_expr * theta0)
+            theta0.assign(theta0 * (1 - delta) + delta * theta_h)
+
+            # break when close enough
+            if errornorm(theta_e_test, theta_e) < 1e-6:
+                break
+            for _ in range(max_inner_solve_count):
+                water_v_h.interpolate(msat_expr)
+                water_v0.assign(water_v0 * (1 - delta) + delta * water_v_h)
+
+                # break when close enough
+                theta_e_test.interpolate(theta_e_expr)
+                if errornorm(theta_e_test, theta_e) < 1e-6:
+                    break
+
+    water_c0.assign(water_t - water_v0)
+
+    # ------------------------------------------------------------------------ #
+    # Run
+    # ------------------------------------------------------------------------ #
+
+    stepper.run(t=0, tmax=tmax)
+
+# ---------------------------------------------------------------------------- #
+# MAIN
+# ---------------------------------------------------------------------------- #
+
+
+if __name__ == "__main__":
+
+    parser = ArgumentParser(
+        description=__doc__,
+        formatter_class=ArgumentDefaultsHelpFormatter
+    )
+    parser.add_argument(
+        '--ncolumns',
+        help="The number of columns in the vertical slice mesh.",
+        type=int,
+        default=moist_skamarock_klemp_defaults['ncolumns']
+    )
+    parser.add_argument(
+        '--nlayers',
+        help="The number of layers for the mesh.",
+        type=int,
+        default=moist_skamarock_klemp_defaults['nlayers']
+    )
+    parser.add_argument(
+        '--dt',
+        help="The time step in seconds.",
+        type=float,
+        default=moist_skamarock_klemp_defaults['dt']
+    )
+    parser.add_argument(
+        "--tmax",
+        help="The end time for the simulation in seconds.",
+        type=float,
+        default=moist_skamarock_klemp_defaults['tmax']
+    )
+    parser.add_argument(
+        '--dumpfreq',
+        help="The frequency at which to dump field output.",
+        type=int,
+        default=moist_skamarock_klemp_defaults['dumpfreq']
+    )
+    parser.add_argument(
+        '--dirname',
+        help="The name of the directory to write to.",
+        type=str,
+        default=moist_skamarock_klemp_defaults['dirname']
+    )
+    args, unknown = parser.parse_known_args()
+
+    moist_skamarock_klemp(**vars(args))

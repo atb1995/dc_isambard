@@ -33,7 +33,7 @@ dry_baroclinic_sphere_defaults = {
 def dry_baroclinic_sphere(
         ncell_per_edge=dry_baroclinic_sphere_defaults['ncell_per_edge'],
         nlayers=dry_baroclinic_sphere_defaults['nlayers'],
-        dt_fine=dry_baroclinic_sphere_defaults['dt'],
+        dt=dry_baroclinic_sphere_defaults['dt'],
         tmax=dry_baroclinic_sphere_defaults['tmax'],
         dumpfreq=dry_baroclinic_sphere_defaults['dumpfreq'],
         dirname=dry_baroclinic_sphere_defaults['dirname']
@@ -78,11 +78,9 @@ def dry_baroclinic_sphere(
         depth = height - running_height
         running_height = height
         layer_height.append(depth)
-    k = 3
-    M = 8
-
-    dt = dt_fine*M
-    my_ensemble = Ensemble(COMM_WORLD, COMM_WORLD.size//(k+1))
+    M = 4
+    k = 4
+    my_ensemble = Ensemble(COMM_WORLD, COMM_WORLD.size//(M))
     base_mesh = GeneralCubedSphereMesh(
         a, num_cells_per_edge_of_panel=ncell_per_edge, degree=2, comm=my_ensemble.comm
     )
@@ -126,38 +124,37 @@ def dry_baroclinic_sphere(
 
 
     nl_solver_parameters = {
-        "snes_converged_reason": None,
-        "snes_lag_preconditioner_persists":None,
-        "snes_lag_preconditioner":-2,
-        "snes_lag_jacobian": -2,
-        "snes_lag_jacobian_persists": None,
-        'snes_ksp_ew': None,
-        'snes_ksp_ew_version': 1,
-        "snes_ksp_ew_threshold": 1e-2,
-        "snes_ksp_ew_rtol0": 1e-3,
-        "mat_type": "matfree",
-        "ksp_type": "gmres",
-        "ksp_converged_reason": None,
-        "ksp_atol": 1e-4,
-        "ksp_rtol": 1e-4,
-        "snes_atol": 1e-4,
-        "snes_rtol": 1e-4,
-        "ksp_max_it": 400,
+    "snes_converged_reason": None,
+    "snes_ksp_ew": None,
+    "snes_ksp_ew_version": 2,
+    "snes_ksp_ew_rtol0": 1e-2,
+    "snes_ksp_ew_threshold": 5e-5,
+    "mat_type": "matfree",
+    "pmat_type":"aij",
+    "ksp_type": "gmres",
+    "ksp_gmres_restart": 100,
+    "ksp_converged_reason": None,
+    "ksp_atol": 1e-6,
+    "ksp_rtol": 1e-6,
+    "snes_atol": 1e-5,
+    "snes_rtol": 1e-5,
+    "ksp_max_it": 400,
+    "pc_type": "python",
+    "pc_python_type": "firedrake.AssembledPC","assembled": {
         "pc_type": "python",
-        "pc_python_type": "firedrake.AssembledPC","assembled": {
-            "pc_type": "python",
-            "pc_python_type": "firedrake.ASMStarPC",
-            "pc_star": {
-                "construct_dim": 0,
-                "sub_sub": {
-                    "pc_type": "lu",
-                    "pc_factor_mat_ordering_type": "rcm",
-                    "pc_factor_reuse_ordering": None,
-                    "pc_factor_reuse_fill": None,
-                    "pc_factor_fill": 1.2
-                }
-            },
-        },}
+        "pc_python_type": "firedrake.ASMStarPC",
+        "pc_star": {
+            "construct_dim": 0,
+            "sub_sub": {
+                "pc_type": "ilu",
+                "pc_factor_levels": 1,
+                "pc_factor_mat_ordering_type": "rcm",
+                "pc_factor_reuse_ordering": None,
+                "pc_factor_reuse_fill": None,
+                "pc_factor_fill": 1.0
+            }
+        },
+    },}
 
     linear_solver_parameters = {'snes_type': 'ksponly',
                                 'ksp_rtol': 1e-5,
@@ -165,10 +162,15 @@ def dry_baroclinic_sphere(
                                 'ksp_type': 'cg',
                                 'pc_type': 'bjacobi',
                                 'sub_pc_type': 'ilu'}
-    # IMEX time stepper
     base_scheme = IMEX_Euler(domain, options = opts, nonlinear_solver_parameters=nl_solver_parameters, linear_solver_parameters=linear_solver_parameters)
-    scheme = Parallel_RIDC(base_scheme, domain, M, k, nonlinear_solver_parameters=nl_solver_parameters,
-                           linear_solver_parameters=linear_solver_parameters, communicator=my_ensemble)
+    node_type = "LEGENDRE"
+    qdelta_imp = "MIN-SR-FLEX"
+    qdelta_exp = "MIN-SR-NS"
+    quad_type = "RADAU-RIGHT"
+
+    scheme =Parallel_SDC(base_scheme, domain, M, k, quad_type, node_type, qdelta_imp,
+                        qdelta_exp, options = opts,  nonlinear_solver_parameters=nl_solver_parameters,final_update=False,
+                        linear_solver_parameters=linear_solver_parameters, initial_guess="copy", communicator=my_ensemble)
     # Time stepper
     stepper = Timestepper(eqn, scheme, io, transport_methods)
     # ------------------------------------------------------------------------ #
@@ -362,7 +364,7 @@ if __name__ == "__main__":
         default=dry_baroclinic_sphere_defaults['nlayers']
     )
     parser.add_argument(
-        '--dt_fine',
+        '--dt',
         help="The time step in seconds.",
         type=float,
         default=dry_baroclinic_sphere_defaults['dt']

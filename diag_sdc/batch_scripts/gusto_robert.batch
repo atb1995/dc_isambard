@@ -1,0 +1,17 @@
+#!/bin/sh
+#SBATCH --job-name=test_gusto_robert
+#SBATCH --output=test_gusto_robert.out
+#SBATCH --time=01:00:00
+#SBATCH --ntasks=32
+
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+
+source $GUSTO_ENV/bin/activate
+
+srun python3 ../compressible_euler/robert_bubble.py

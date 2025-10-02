@@ -1,0 +1,18 @@
+#!/bin/sh
+#SBATCH --job-name=test_gusto_hydro_sk
+#SBATCH --output=test_gusto_hydro_sk.out
+#SBATCH --time=00:30:00
+#SBATCH --ntasks=32
+#SBATCH --mem-per-cpu=4000
+
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+
+source $GUSTO_ENV/bin/activate
+
+srun python3 ../compressible_euler/skamarock_klemp_hydrostatic.py

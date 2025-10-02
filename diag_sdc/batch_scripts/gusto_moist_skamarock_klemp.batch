@@ -1,0 +1,17 @@
+#!/bin/sh
+#SBATCH --job-name=test_gusto_moist_sk
+#SBATCH --output=test_gusto_moist_sk.out
+#SBATCH --time=03:00:00
+#SBATCH --ntasks=16
+
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+
+source $GUSTO_ENV/bin/activate
+
+srun python3 ../compressible_euler/moist_skamarock_klemp.py --dt 30

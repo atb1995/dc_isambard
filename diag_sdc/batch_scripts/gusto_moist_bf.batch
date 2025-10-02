@@ -1,0 +1,17 @@
+#!/bin/sh
+#SBATCH --job-name=test_gusto_moist_bf
+#SBATCH --output=test_gusto_moist_bf.out
+#SBATCH --time=03:00:00
+#SBATCH --ntasks=32
+
+
+module load PrgEnv-gnu
+module load cray-python
+
+export OMP_NUM_THREADS=1
+export GUSTO_ENV=/home/u35z/alexbrown.u35z/venv-gusto
+export GUSTO_DIR=/home/u35z/alexbrown.u35z/gusto
+
+source $GUSTO_ENV/bin/activate
+
+srun python3 ../compressible_euler/moist_bryan_fritsch.py --dt 1.0
