@@ -18,6 +18,8 @@ from firedrake import (
 )
 from gusto import *
 
+from mpi4py import MPI
+
 import time
 
 dry_baroclinic_sphere_defaults = {
@@ -26,7 +28,10 @@ dry_baroclinic_sphere_defaults = {
     'dt': 450.0,               # 15 minutes
     'tmax': 15.*24.*60.*60.,   # 15 days
     'dumpfreq': 12,            # Corresponds to every 12 hours with default opts
-    'dirname': 'dry_baroclinic_sphere_ridc'
+    'dirname': 'dry_baroclinic_sphere_ridc',
+    'time_ranks': 4,
+    'precompile_only': False,
+    'flush_freq': 12            # Corresponds to every 12 hours with default opts
 }
 
 
@@ -36,7 +41,10 @@ def dry_baroclinic_sphere(
         dt=dry_baroclinic_sphere_defaults['dt'],
         tmax=dry_baroclinic_sphere_defaults['tmax'],
         dumpfreq=dry_baroclinic_sphere_defaults['dumpfreq'],
-        dirname=dry_baroclinic_sphere_defaults['dirname']
+        dirname=dry_baroclinic_sphere_defaults['dirname'],
+        time_ranks=dry_baroclinic_sphere_defaults['time_ranks'],
+        precompile_only=dry_baroclinic_sphere_defaults['precompile_only'],
+        flush_freq=dry_baroclinic_sphere_defaults['flush_freq']
 ):
 
     # ------------------------------------------------------------------------ #
@@ -78,9 +86,10 @@ def dry_baroclinic_sphere(
         depth = height - running_height
         running_height = height
         layer_height.append(depth)
-    k = 3
-    M = 6
+    k = time_ranks - 1
+    M = 4
     J = int(tmax/dt)
+    comm = COMM_WORLD
     my_ensemble = Ensemble(COMM_WORLD, COMM_WORLD.size//(k+1))
     base_mesh = GeneralCubedSphereMesh(
         a, num_cells_per_edge_of_panel=ncell_per_edge, degree=2, comm=my_ensemble.comm
@@ -120,7 +129,7 @@ def dry_baroclinic_sphere(
     # Transport options -- use embedded DG for theta transport
     transport_methods = [DGUpwind(eqn, "u"),
                         SplitDGUpwind(eqn, "rho"),
-                        SplitDGUpwind(eqn, "theta", ibp=SUPGOptions.ibp)]
+                        SplitDGUpwind(eqn, "theta")]
 
 
 
@@ -131,7 +140,6 @@ def dry_baroclinic_sphere(
     'snes_converged_reason': None,
     'ksp_converged_reason': None,
     "mat_type": "matfree",
-    "pmat_type":"aij",
     "ksp_type": "gmres",
     "ksp_gmres_restart": 100,
     "ksp_atol": 1e-9,
@@ -156,47 +164,40 @@ def dry_baroclinic_sphere(
     },}
 
     nl_solver_parameters = {
-    # SNES/KSP monitors (diagnostic)
-    'snes_monitor': None,
-    'snes_view': None,
-    'snes_linesearch_monitor': None,
     'snes_converged_reason': None,
-    'ksp_monitor': None,
-    'ksp_monitor_true_residual': None,
     'ksp_converged_reason': None,
-
-    # SNES robustness
-    'snes_type': 'newtonls',
-    'snes_linesearch_type': 'bt',
-    'snes_linesearch_maxstep': 1.0,
-    # optional temporary diagnostic:
-    'snes_max_it': 80,   # increase temporarily to see if it slowly converges
-
-    # Use flexible GMRES if preconditioner varies
-    'ksp_type': 'fgmres',
-
-    # Keep matfree for performance, but debug sub-LU fill:
+    "snes_lag_preconditioner_persists":None,
+    "snes_lag_preconditioner":-2,
+    "snes_lag_jacobian": -2,
+    "snes_lag_jacobian_persists": None,
+    "snes_ksp_ew": None,
+    "snes_ksp_ew_version": 2,
+    "snes_ksp_ew_rtol0": 1e-2,
+    "snes_ksp_ew_threshold": 5e-5,
     "mat_type": "matfree",
-    "pmat_type":"aij",
-
-    # Keep your assembled ASM PC but change subblock LU options
-    "assembled": {
+    "ksp_type": "gmres",
+    "ksp_gmres_restart": 10,
+    "ksp_converged_reason": None,
+    "ksp_atol": 1e-4,
+    "ksp_rtol": 1e-4,
+    "snes_atol": 1e-3,
+    "snes_rtol": 1e-3,
+    "ksp_max_it": 400,
+    "pc_type": "python",
+    "pc_python_type": "firedrake.AssembledPC","assembled": {
         "pc_type": "python",
         "pc_python_type": "firedrake.ASMStarPC",
         "pc_star": {
-            "construct_dim": 0,     # try 1 later if needed
+            "construct_dim": 0,
             "sub_sub": {
                 "pc_type": "lu",
-                # increase allowed fill so factorization can succeed
-                "pc_factor_fill": 3.0,
-                # recompute factorization rather than reusing possibly-insufficient fill
-                "pc_factor_reuse_fill": False,
-                "pc_factor_reuse_ordering": False,
                 "pc_factor_mat_ordering_type": "rcm",
+                "pc_factor_reuse_ordering": None,
+                "pc_factor_reuse_fill": None,
+                "pc_factor_fill": 1.0
             }
         },
-    },
-    }
+    },}
 
     linear_solver_parameters = {'snes_type': 'ksponly',
                                 'ksp_rtol': 1e-5,
@@ -205,8 +206,8 @@ def dry_baroclinic_sphere(
                                 'pc_type': 'bjacobi',
                                 'sub_pc_type': 'ilu'}
     # IMEX time stepper
-    base_scheme = IMEX_Euler(domain, options = opts, nonlinear_solver_parameters=nl_solver_parameters, linear_solver_parameters=linear_solver_parameters)
-    scheme = Parallel_RIDC(base_scheme, domain, M, k, J, output_freq=dumpfreq, options=opts, flush_freq=1, nonlinear_solver_parameters=nl_solver_parameters,
+    base_scheme = IMEX_Euler(domain, nonlinear_solver_parameters=nl_solver_parameters, linear_solver_parameters=linear_solver_parameters)
+    scheme = Parallel_RIDC(base_scheme, domain, M, k, J, output_freq=dumpfreq, flush_freq=flush_freq, nonlinear_solver_parameters=nl_solver_parameters,
                            linear_solver_parameters=linear_solver_parameters, communicator=my_ensemble)
     # Time stepper
     stepper = Timestepper(eqn, scheme, io, transport_methods)
@@ -369,8 +370,17 @@ def dry_baroclinic_sphere(
         # ------------------------------------------------------------------------ #
     # Run
     # ------------------------------------------------------------------------ #
+    # Diagnostic print to the log so we know we reached the time loop
+    if comm.rank == 0:
+        print("[RIDC-DIAG] Reached pre-time-loop barrier. About to start timestepping...", flush=True)
+
+    # Ensure all global ranks and each ensemble group are synchronized
+    comm.Barrier()
+    if my_ensemble is not None:
+        my_ensemble.comm.Barrier()
     start_time = time.time()
-    stepper.run(t=0, tmax=tmax)
+    if not precompile_only:
+        stepper.run(t=0, tmax=tmax)
     end_time = time.time()
     if my_ensemble.ensemble_comm.rank == 0:
         print("dt_coarse: ", dt)
@@ -424,6 +434,26 @@ if __name__ == "__main__":
         type=str,
         default=dry_baroclinic_sphere_defaults['dirname']
     )
+    parser.add_argument(
+        '--time_ranks',
+        help="How many ranks in time for RIDC",
+        type=int,
+        default=dry_baroclinic_sphere_defaults['time_ranks']
+    )
+
+    parser.add_argument(
+        '--precompile_only',
+        help="Whether to only precompile the kernels.",
+        type=bool,
+        default=dry_baroclinic_sphere_defaults['precompile_only']
+    )
+    parser.add_argument(
+        '--flush_freq',
+        help="The frequency at which to flush pipe.",
+        type=int,
+        default=dry_baroclinic_sphere_defaults['flush_freq']
+    )
+
     args, unknown = parser.parse_known_args()
 
     dry_baroclinic_sphere(**vars(args))
